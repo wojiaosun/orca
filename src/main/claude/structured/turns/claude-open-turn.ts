@@ -7,45 +7,22 @@ import type { StructuredAgentSessionEventSink } from '../../../native-chat/agent
 import { readPromptSuggestionText } from '../../../native-chat/agent-session-wire/publication/subscribers/agent-session-prompt-suggestion-text'
 import {
   claudeCurrentTurnIdentity,
+  claudeTurnEndResolution,
   claudeTurnLifecycleItem,
   type ClaudeCurrentTurn,
   type ClaudeTurnEnd
 } from './claude-turn-lifecycle-item'
 import type { ClaudeCommandTurn } from './claude-command-turn'
 import { createClaudeTurnOpener, type ClaudeTurnSource } from './claude-turn-opening'
-import {
-  claudeQuotaTurnEndResolution,
-  refineClaudeQuotaTurnEnd
-} from '../journal/claude-terminal-failure'
+import { refineClaudeQuotaTurnEnd } from '../journal/claude-terminal-failure'
 import { writeClaudeStopReadings, type ClaudeStopCheck } from '../../claude-stop-readings'
-import {
-  agentJournalTurnRowReservedBytes,
-  writeAgentJournalTurnRow
-} from '../../../native-chat/agent-session-timeline/agent-journal-turn-row-revision'
-import type { JournalTimelineItemResolution } from '../../../native-chat/agent-session-journal/writing/journal-timeline-resolution'
+import { writeAgentJournalTurnRow } from '../../../native-chat/agent-session-timeline/agent-journal-turn-row-revision'
 import type { ClaudeUsageLimitEvidence } from '../journal/claude-usage-limits'
 import type { ClaudeStartedSend } from '../claude-structured-dispatch-state'
 import type { ClaudeStructuredSessionEvent } from '../lifecycle/claude-structured-session-event'
 
 /** The ending a person's Stop at the write position would record instead. */
 export type ClaudeStoppedTurnEnd = { check: ClaudeStopCheck; end: ClaudeTurnEnd }
-
-function claudeTurnEndResolution(
-  turn: ClaudeCurrentTurn,
-  end: ClaudeTurnEnd,
-  contextUsage: AgentSessionContextUsage | undefined,
-  quotaEnd: boolean
-): { resolution: JournalTimelineItemResolution; reservedBytes: number } {
-  const item = claudeTurnLifecycleItem(turn, end)
-  const write = { lifecycle: item.body, ...(contextUsage ? { contextUsage } : {}) }
-  const target = { identity: item.identity }
-  return {
-    resolution: quotaEnd
-      ? claudeQuotaTurnEndResolution(item.identity, write)
-      : { kind: 'turn-row', target, write },
-    reservedBytes: agentJournalTurnRowReservedBytes(target, write)
-  }
-}
 
 export type ClaudeOpenTurnDeps = {
   sink: StructuredAgentSessionEventSink
@@ -137,6 +114,13 @@ export class ClaudeOpenTurn {
 
   confirmProviderCycle(): void {
     this.cycleTurn = this.current
+  }
+
+  anchorStartedSend(userItemId: string, requestedAt: number | null): void {
+    if (this.current) {
+      this.current.userItemId = userItemId
+      this.current.requestedAt ??= requestedAt ?? undefined
+    }
   }
 
   /** Reset per frame so send ownership cannot leak into later frames. */

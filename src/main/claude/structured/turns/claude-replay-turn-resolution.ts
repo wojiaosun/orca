@@ -3,6 +3,7 @@ import {
   releaseClaudeDispatchesUnansweredAtIdle
 } from './claude-command-lifecycle'
 import { claudeSessionStateEndsTurn } from './claude-session-state-turn-over'
+import { isRootClaudeFrame } from './claude-turn-opening'
 import { forgetRetiredWaiter } from '../dispatch/claude-structured-dispatch-waiters'
 import { settleCancelledClaudeDispatchWaiters } from '../dispatch/claude-structured-dispatch'
 import {
@@ -16,6 +17,10 @@ import type {
 import type { ClaudeSession } from '../claude-structured-session-state'
 import { readClaudeFrameString } from '../startup/claude-structured-init-proof'
 import { claudeDispatchContentKey } from '../dispatch/claude-structured-dispatch-content'
+import {
+  agentJournalItemKey,
+  agentJournalSubmissionKey
+} from '../../../../shared/agent-session/journal/agent-session-journal-item-key'
 import type { AgentJournalAnsweredTurnIdentity } from '../../../../shared/agent-session/journal/agent-session-journal-types'
 
 /** Settle provider-proven delivery independently of replay-row acceptance reconciliation. */
@@ -57,9 +62,11 @@ export function resolveClaudeReplayTurn(
   }
 
   // Explicit correlation outranks content and queue order across identical prompts and timeout boundaries.
-  const userMessageUuid = readClaudeFrameString(message, 'user_message_uuid')
   // Each folded send settles under its own UUID, never a shared result-frame alias.
   const resultUserMessageUuids = isCompletedCommand ? claudeResultUserMessageUuids(message) : []
+  const userMessageUuid =
+    readClaudeFrameString(message, 'user_message_uuid') ??
+    (resultUserMessageUuids.length === 1 ? resultUserMessageUuids[0] : undefined)
   for (const member of resultUserMessageUuids) {
     if (member === userMessageUuid) {
       continue
@@ -89,7 +96,14 @@ export function resolveClaudeReplayTurn(
         settleCancelledClaudeDispatchWaiters(session, [exact.sentUuid], onSettledLate)
         return null
       }
-      return settleLiveDispatch(session, exact, uuid, isUserReplay, onSettledLate)
+      return settleLiveDispatch(
+        session,
+        exact,
+        uuid,
+        isUserReplay,
+        onSettledLate,
+        isUserReplay || (isCompletedCommand && isRootClaudeFrame(message))
+      )
     }
     const retired = session.retiredDispatchWaiters.find(
       (candidate) => candidate.sentUuid === userMessageUuid
@@ -108,7 +122,7 @@ export function resolveClaudeReplayTurn(
 
   const exact = session.dispatchWaiters.find((candidate) => candidate.sentUuid === uuid)
   if (exact) {
-    return settleLiveDispatch(session, exact, uuid, isUserReplay, onSettledLate)
+    return settleLiveDispatch(session, exact, uuid, isUserReplay, onSettledLate, isUserReplay)
   }
   const retired = session.retiredDispatchWaiters.find((candidate) => candidate.sentUuid === uuid)
   if (retired) {
@@ -169,8 +183,14 @@ function settleLiveDispatch(
   waiter: ClaudeDispatchWaiter,
   uuid: string,
   isUserReplay: boolean,
-  onSettledLate?: ClaudeLateDispatchSettlement
+  onSettledLate?: ClaudeLateDispatchSettlement,
+  canAnchorOutputTurn = false
 ): ClaudeReplayTurnOrigin | null {
+  const opener = startedTurn(session, waiter, canAnchorOutputTurn)
+  if (opener) {
+    settleWaiter(session, waiter, uuid, onSettledLate, opener)
+    return null
+  }
   const joinsTurn =
     session.translator?.turnCycle.ownsLiveProviderCycle === true ||
     (waiter.steers === true && session.translator?.currentTurnId != null)
@@ -181,6 +201,32 @@ function settleLiveDispatch(
   return isUserReplay && !joinsTurn
     ? { requestedAt: waiter.requestedAt, clientMessageId: waiter.clientMessageId }
     : null
+}
+
+function startedTurn(
+  session: ClaudeSession,
+  waiter: ClaudeDispatchWaiter,
+  canAnchorOutputTurn: boolean
+): AgentJournalAnsweredTurnIdentity | undefined {
+  const cycle = session.translator?.turnCycle
+  const turn = cycle?.identity
+  if (!turn || !cycle.ownsLiveProviderCycle || waiter.steers || !waiter.clientMessageId) {
+    return undefined
+  }
+  const userItemId = agentJournalSubmissionKey(waiter.clientMessageId)
+  if (cycle.userItemId === userItemId) {
+    return { turn, via: 'start' }
+  }
+  // Claude can stream before sending the opener's UUID-correlated replay or result.
+  if (
+    canAnchorOutputTurn &&
+    waiter.priorTurnId !== session.translator?.currentTurnId &&
+    cycle.userItemId === agentJournalItemKey(turn)
+  ) {
+    cycle.anchorStartedSend(userItemId, waiter.requestedAt)
+    return { turn, via: 'start' }
+  }
+  return undefined
 }
 
 function claudeResultUserMessageUuids(message: Record<string, unknown>): string[] {

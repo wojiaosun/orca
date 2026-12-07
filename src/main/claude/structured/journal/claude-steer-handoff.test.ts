@@ -229,6 +229,100 @@ function openHarness(options?: { holdInterrupt?: boolean }) {
   }
 }
 
+describe('Claude turn ownership when assistant output precedes the send receipt', () => {
+  async function dispatch(h: ReturnType<typeof openHarness>, number: number): Promise<string> {
+    await h.adapter.dispatch({
+      sessionId: 'chat-1',
+      clientMessageId: `group-post-${number}`,
+      body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'Reply in group' }] },
+      requestedAt: 10_000 + number,
+      fence: 1
+    })
+    return sentUuid(h.sent[number - 1])
+  }
+
+  it('owns both consecutive turns when a result is the first receipt', async () => {
+    const h = openHarness()
+    await h.startSession()
+    try {
+      for (const number of [1, 2]) {
+        const uuid = await dispatch(h, number)
+        h.emit(11_000 + number * 10, {
+          type: 'assistant',
+          uuid: `assistant-${number}`,
+          message: { role: 'assistant', content: [{ type: 'text', text: `Reply ${number}` }] }
+        })
+        h.emit(11_001 + number * 10, {
+          type: 'result',
+          subtype: 'success',
+          uuid: `result-${number}`,
+          ...(number === 1 ? { user_message_uuid: uuid } : { user_message_uuids: [uuid] })
+        })
+      }
+      expect(h.lateSettlements).toMatchObject([
+        { clientMessageId: 'group-post-1', answeredInTurn: { via: 'start' } },
+        { clientMessageId: 'group-post-2', answeredInTurn: { via: 'start' } }
+      ])
+      expect(h.finalTurns()).toMatchObject([
+        { turnId: 'assistant-1', userItemId: 'orca:group-post-1', outcome: 'success' },
+        { turnId: 'assistant-2', userItemId: 'orca:group-post-2', outcome: 'success' }
+      ])
+    } finally {
+      await h.adapter.closeAll()
+    }
+  })
+
+  it('anchors a stream-opened turn on the exact user replay before the result can settle it', async () => {
+    const h = openHarness()
+    await h.startSession()
+    try {
+      const uuid = await dispatch(h, 1)
+      h.emit(11_000, {
+        type: 'stream_event',
+        uuid: 'stream-1',
+        event: {
+          type: 'message_start',
+          message: { id: 'msg_1', role: 'assistant', content: [] }
+        }
+      })
+      h.emit(11_001, {
+        type: 'stream_event',
+        uuid: 'thinking-1',
+        event: {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'thinking', thinking: '' }
+        }
+      })
+      h.emit(11_002, {
+        type: 'user',
+        uuid,
+        isReplay: true,
+        message: { role: 'user', content: [{ type: 'text', text: 'Reply in group' }] }
+      })
+      expect(h.lateSettlements).toMatchObject([
+        { clientMessageId: 'group-post-1', answeredInTurn: { via: 'start' } }
+      ])
+      h.emit(11_003, {
+        type: 'assistant',
+        uuid: 'assistant-1',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] }
+      })
+      h.emit(11_004, {
+        type: 'result',
+        subtype: 'success',
+        uuid: 'result-1',
+        user_message_uuid: uuid
+      })
+      expect(h.finalTurns()).toMatchObject([
+        { turnId: 'stream-1', userItemId: 'orca:group-post-1', outcome: 'success' }
+      ])
+    } finally {
+      await h.adapter.closeAll()
+    }
+  })
+})
+
 describe('Claude steer handoff when a steer aborts before assistant output', () => {
   it('replays Trial 1 frames as one steered turn instead of a cancelled stop', async () => {
     const h = openHarness()
