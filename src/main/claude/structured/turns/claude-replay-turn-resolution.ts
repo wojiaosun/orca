@@ -128,15 +128,25 @@ function resolveClaudeDispatchFrame(
   const receiptUuid = userMessageUuid && !explicitInputUuid ? sentUuid : uuid
   const exact = session.dispatchWaiters.find((candidate) => candidate.sentUuid === sentUuid)
   if (exact) {
-    // A Stop before Claude checked the prompt ends it unechoed; Claude lists it as dropped, never run.
     if (
       userMessageUuid &&
       isCompletedCommand &&
       message.terminal_reason === 'aborted_streaming' &&
-      !exact.echoUuid &&
       !exact.acceptsResult
     ) {
-      settleCancelledClaudeDispatchWaiters(session, [sentUuid], onSettledLate)
+      // Stop can name dropped inputs; an earlier echo proves delivery, not ownership of this turn.
+      if (exact.echoUuid) {
+        const opener = startedTurn(session, exact)
+        settleWaiter(
+          session,
+          exact,
+          exact.echoUuid,
+          onSettledLate,
+          opener === 'ambiguous' ? undefined : opener
+        )
+      } else {
+        settleCancelledClaudeDispatchWaiters(session, [sentUuid], onSettledLate)
+      }
       return null
     }
     return settleLiveDispatch(
