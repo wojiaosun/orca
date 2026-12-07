@@ -16,10 +16,38 @@ import type {
 import { ClaudeStructuredSessionAdapter } from '../claude-structured-session-adapter'
 import type { ClaudeLateDispatchOutcome } from '../claude-structured-dispatch-state'
 import { CLAUDE_STRUCTURED_BASE_OPTIONS } from '../launch/claude-structured-launch-resolution'
+import { keptClaudeTurn } from '../../relay/claude-kept-turn'
+import { createClaudeJournalTranslator } from './claude-structured-journal-translation'
+import { claudeTurnLifecycleIdentity } from '../turns/claude-turn-lifecycle-item'
+import { agentSessionSendBodyFingerprint } from '../../../../shared/agent-session/requests/structured-agent-session-send-mutation'
+import { ensureAgentSessionAttachmentClaimTables } from '../../../native-chat/agent-session-attachments/agent-session-attachment-claims'
+import { runJournalTransaction } from '../../../native-chat/agent-session-journal/database/journal-database'
+import { applyJournalDomainDispatch } from '../../../native-chat/agent-session-journal/journal-domain-dispatch'
+import { migrateJournalDomainSchema } from '../../../native-chat/agent-session-journal/journal-domain-schema'
+import { journalDomainSubmission } from '../../../native-chat/agent-session-journal/journal-domain-status-inputs'
+import { applyJournalDomainSubmission } from '../../../native-chat/agent-session-journal/journal-domain-submission-admission'
+import { readJournalDomainTurnAttribution } from '../../../native-chat/agent-session-journal/journal-domain-turn-attribution'
+import { journalVisibleItem } from '../../../native-chat/agent-session-journal/journal-sql-item-reads'
+import { JournalSqlScope } from '../../../native-chat/agent-session-journal/journal-sql-scope'
+import { runJournalSqlSteps } from '../../../native-chat/agent-session-journal/journal-sql-steps'
+import type { JournalWriterStep } from '../../../native-chat/agent-session-journal/writing/journal-writer-step'
+import Database from '../../../sqlite/sync-database'
 
 const SESSION = '00000000-0000-4000-8000-00000000c1a1'
 
 const root = { session_id: SESSION, parent_tool_use_id: null }
+const chatIdentity = {
+  sessionId: 'chat-1',
+  workspaceId: 'workspace-1',
+  hostId: 'local',
+  agent: 'claude' as const,
+  providerHandle: null
+}
+const groupPrompt = () => ({
+  kind: 'message' as const,
+  role: 'user' as const,
+  blocks: [{ type: 'text' as const, text: 'Reply in group' }]
+})
 
 function sentUuid(message: Record<string, unknown> | undefined): string {
   if (typeof message?.uuid !== 'string') {
@@ -28,7 +56,11 @@ function sentUuid(message: Record<string, unknown> | undefined): string {
   return message.uuid
 }
 
-function openHarness(options?: { holdInterrupt?: boolean }) {
+function openHarness(options?: {
+  holdInterrupt?: boolean
+  sink?: StructuredAgentSessionEventSink
+  onReceipt?: (settlement: ClaudeLateDispatchOutcome) => void
+}) {
   let handlers: ClaudeStreamJsonConnectionHandlers = {}
   const sent: Record<string, unknown>[] = []
   const writes: { identity: AgentJournalItemIdentity; body: AgentJournalItemBody }[] = []
@@ -49,6 +81,7 @@ function openHarness(options?: { holdInterrupt?: boolean }) {
     now: () => tick,
     onDispatchSettledLate: (settlement) => {
       lateSettlements.push(settlement)
+      options?.onReceipt?.(settlement)
     },
     resolveLaunch: async () => ({
       pathToClaudeCodeExecutable: '/usr/local/bin/claude',
@@ -118,16 +151,10 @@ function openHarness(options?: { holdInterrupt?: boolean }) {
 
   const startSession = async () => {
     await adapter.acquire({
-      identity: {
-        sessionId: 'chat-1',
-        workspaceId: 'workspace-1',
-        hostId: 'local',
-        agent: 'claude',
-        providerHandle: null
-      },
+      identity: chatIdentity,
       fence: 1,
       spawnToken: 'spawn-1',
-      events: sink
+      events: options?.sink ?? sink
     })
   }
 
@@ -234,7 +261,7 @@ describe('Claude turn ownership when assistant output precedes the send receipt'
     await h.adapter.dispatch({
       sessionId: 'chat-1',
       clientMessageId: `group-post-${number}`,
-      body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'Reply in group' }] },
+      body: groupPrompt(),
       requestedAt: 10_000 + number,
       fence: 1
     })
@@ -260,8 +287,16 @@ describe('Claude turn ownership when assistant output precedes the send receipt'
         })
       }
       expect(h.lateSettlements).toMatchObject([
-        { clientMessageId: 'group-post-1', answeredInTurn: { via: 'start' } },
-        { clientMessageId: 'group-post-2', answeredInTurn: { via: 'start' } }
+        {
+          clientMessageId: 'group-post-1',
+          providerIdentity: { uuid: 'result-1' },
+          answeredInTurn: { via: 'start' }
+        },
+        {
+          clientMessageId: 'group-post-2',
+          providerIdentity: { uuid: sentUuid(h.sent[1]) },
+          answeredInTurn: { via: 'start' }
+        }
       ])
       expect(h.finalTurns()).toMatchObject([
         { turnId: 'assistant-1', userItemId: 'orca:group-post-1', outcome: 'success' },
@@ -272,10 +307,143 @@ describe('Claude turn ownership when assistant output precedes the send receipt'
     }
   })
 
-  it('anchors a stream-opened turn on the exact user replay before the result can settle it', async () => {
-    const h = openHarness()
-    await h.startSession()
+  it.each([
+    { scenario: 'correlated output', correlated: true, foldedStarted: false, earlyVia: ['steer'] },
+    { scenario: 'uncorrelated output', correlated: false, foldedStarted: false, earlyVia: [] },
+    {
+      scenario: 'a started folded send',
+      correlated: true,
+      foldedStarted: true,
+      earlyVia: ['steer']
+    }
+  ])(
+    'a folded echo cannot steal the opener with $scenario',
+    async ({ correlated, foldedStarted, earlyVia }) => {
+      const h = openHarness()
+      await h.startSession()
+      try {
+        const a = await dispatch(h, 1)
+        const b = await dispatch(h, 2)
+        if (foldedStarted) {
+          h.emit(10_999, { type: 'command_lifecycle', command_uuid: b, state: 'started' })
+        }
+        h.emit(11_000, {
+          type: 'assistant',
+          uuid: 'assistant-a',
+          ...(correlated ? { user_message_uuid: a } : {}),
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] }
+        })
+        h.emit(11_001, {
+          type: 'user',
+          uuid: b,
+          isReplay: true,
+          message: { role: 'user', content: [{ type: 'text', text: 'Reply in group' }] }
+        })
+        expect(
+          h.lateSettlements.map(
+            (receipt) => 'providerIdentity' in receipt && receipt.answeredInTurn?.via
+          )
+        ).toEqual(earlyVia)
+        h.emit(11_002, {
+          type: 'result',
+          subtype: 'success',
+          uuid: 'folded-result',
+          user_message_uuid: a,
+          user_message_uuids: [a, b]
+        })
+        expect(h.lateSettlements).toMatchObject([
+          { clientMessageId: 'group-post-2', answeredInTurn: { via: 'steer' } },
+          { clientMessageId: 'group-post-1', answeredInTurn: { via: 'start' } }
+        ])
+        expect(h.finalTurns()).toMatchObject([
+          { turnId: 'assistant-a', userItemId: 'orca:group-post-1', outcome: 'success' }
+        ])
+      } finally {
+        await h.adapter.closeAll()
+      }
+    }
+  )
+
+  it('keeps the stream opener readable by turn index after a kept Claude resumes', async () => {
+    const db = new Database(':memory:')
+    const target = { sessionId: 'chat-1', epoch: 'epoch', ownerToken: 'owner' }
+    const scope = new JournalSqlScope(db, target.sessionId, target.epoch)
+    const turnIdentity = claudeTurnLifecycleIdentity(SESSION, 'stream-1')
+    const turnItemId = agentJournalItemKey(turnIdentity)
+    const body = groupPrompt()
+    let savedAt = 10_000
+    const write = (step: JournalWriterStep) => {
+      const result = runJournalTransaction(db, () =>
+        runJournalSqlSteps(db, { target, operation: { kind: 'steps', steps: [step] } }, savedAt++)
+      )
+      expect(result.value.failure).toBeUndefined()
+      return { accepted: true as const }
+    }
+    const sink: StructuredAgentSessionEventSink = {
+      appendItem: (identity, body, options) => {
+        write({
+          kind: 'item',
+          identity,
+          body,
+          options: { ...options, fence: 1 },
+          reservedBytes: 8192
+        })
+      },
+      tryReviseResolvedItem: (reservedBytes, resolution, options) =>
+        write({
+          kind: 'resolved-item',
+          reservedBytes,
+          resolution,
+          options: { ...options, fence: 1 }
+        }),
+      appendTombstone: () => {},
+      publish: () => {}
+    }
+    const h = openHarness({
+      sink,
+      onReceipt: (settlement) => {
+        if ('providerIdentity' in settlement) {
+          runJournalTransaction(db, () =>
+            applyJournalDomainDispatch(
+              db,
+              target,
+              {
+                kind: 'late-dispatch',
+                input: { ...settlement, fence: 1, state: 'accepted' }
+              },
+              savedAt++
+            )
+          )
+        }
+      }
+    })
     try {
+      migrateJournalDomainSchema(db)
+      ensureAgentSessionAttachmentClaimTables(db)
+      db.prepare(`INSERT INTO journal_chat_state(session_id,workspace_id,epoch,last_sequence,highest_fence)
+        VALUES('chat-1','workspace-1','epoch',0,1)`).run()
+      runJournalTransaction(db, () =>
+        applyJournalDomainSubmission(
+          db,
+          '',
+          target,
+          {
+            kind: 'submission',
+            input: {
+              clientMessageId: 'group-post-1',
+              body,
+              payloadFingerprint: agentSessionSendBodyFingerprint(target.sessionId, body),
+              fence: 1,
+              origin: 'client',
+              source: { kind: 'user' },
+              handoverRecorded: true
+            }
+          },
+          { identity: chatIdentity },
+          savedAt++
+        )
+      )
+      await h.startSession()
       const uuid = await dispatch(h, 1)
       h.emit(11_000, {
         type: 'stream_event',
@@ -286,39 +454,54 @@ describe('Claude turn ownership when assistant output precedes the send receipt'
         }
       })
       h.emit(11_001, {
-        type: 'stream_event',
-        uuid: 'thinking-1',
-        event: {
-          type: 'content_block_start',
-          index: 0,
-          content_block: { type: 'thinking', thinking: '' }
-        }
-      })
-      h.emit(11_002, {
         type: 'user',
         uuid,
         isReplay: true,
         message: { role: 'user', content: [{ type: 'text', text: 'Reply in group' }] }
       })
-      expect(h.lateSettlements).toMatchObject([
-        { clientMessageId: 'group-post-1', answeredInTurn: { via: 'start' } }
-      ])
-      h.emit(11_003, {
-        type: 'assistant',
-        uuid: 'assistant-1',
-        message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] }
+      expect(journalDomainSubmission(scope, 'group-post-1')).toMatchObject({
+        dispatchState: 'accepted',
+        answeredInTurn: { via: 'start' }
       })
-      h.emit(11_004, {
-        type: 'result',
-        subtype: 'success',
-        uuid: 'result-1',
-        user_message_uuid: uuid
-      })
-      expect(h.finalTurns()).toMatchObject([
-        { turnId: 'stream-1', userItemId: 'orca:group-post-1', outcome: 'success' }
-      ])
+      const running = journalVisibleItem(db, scope.prefix, turnItemId)
+      if (!running) {
+        throw new Error('missing saved turn')
+      }
+      const kept = keptClaudeTurn([running], SESSION)
+      if (kept?.kind !== 'turn') {
+        throw new Error('expected a kept running turn')
+      }
+      const resumed = createClaudeJournalTranslator({ sink })
+      try {
+        resumed.adoptKept({
+          turn: kept.turn,
+          tools: [],
+          backgroundTasks: [],
+          subagentLaunches: new Map()
+        })
+        resumed.handle({
+          type: 'message',
+          sessionId: target.sessionId,
+          observedAt: 11_002,
+          message: {
+            ...root,
+            type: 'result',
+            subtype: 'success',
+            uuid: 'resumed-result',
+            user_message_uuid: uuid
+          }
+        })
+        const ended = journalVisibleItem(db, scope.prefix, turnItemId)
+        expect(ended?.body).toMatchObject({ state: 'completed', outcome: 'success' })
+        const attribution = readJournalDomainTurnAttribution(scope, 'stream-1', ended!.sequence)
+        expect(attribution.opener?.itemId).toBe('orca:group-post-1')
+        expect(attribution.messages?.map((item) => item.itemId)).toEqual(['orca:group-post-1'])
+      } finally {
+        resumed.dispose()
+      }
     } finally {
       await h.adapter.closeAll()
+      db.close()
     }
   })
 })

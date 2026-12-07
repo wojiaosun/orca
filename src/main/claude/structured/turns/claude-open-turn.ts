@@ -46,6 +46,7 @@ export class ClaudeOpenTurn {
   /** Track root work since cycle init; background output may open a turn before that init. */
   private cycleWorkObserved = false
   private cycleTurn: ClaudeCurrentTurn | null = null
+  private cycleInput: string | null = null
   /** Input choices follow actual work; correlation also includes API errors. */
   inputChoiceWorkObserved = false
   /** The ending of a step a steer cut short, until the steer's own cycle starts. */
@@ -116,10 +117,16 @@ export class ClaudeOpenTurn {
     this.cycleTurn = this.current
   }
 
+  get outputInputUuid(): string | null {
+    return this.cycleInput
+  }
+
   anchorStartedSend(userItemId: string, requestedAt: number | null): void {
     if (this.current) {
       this.current.userItemId = userItemId
       this.current.requestedAt ??= requestedAt ?? undefined
+      // A kept agent resumes from this row even if it hasn't sent a result yet.
+      this.publish(this.current)
     }
   }
 
@@ -136,11 +143,13 @@ export class ClaudeOpenTurn {
   observeProviderCycleStart(): void {
     this.steerHandoffEnd = null
     this.cycleTurn = null
+    this.cycleInput = null
     this.cycleWorkObserved = this.inputChoiceWorkObserved = this.reopenSuppressed = false
   }
 
-  observeProviderCycleWork(): void {
+  observeProviderCycleWork(inputUuid: string | null): void {
     this.cycleWorkObserved = true
+    this.cycleInput ??= inputUuid
   }
 
   /** Supersede the previous turn before opening another; a missing result must not leave old work live. */
@@ -174,6 +183,7 @@ export class ClaudeOpenTurn {
     this.usageLimitEvidence = null
     this.deps.onOpen?.()
     if (this.current) {
+      this.cycleInput = null
       this.deps.turnSuperseded()
       this.deps.endOpenWork(this.current.sessionId, observedAt)
       this.publish(this.current, {
@@ -235,6 +245,7 @@ export class ClaudeOpenTurn {
     this.suppressReopenOnFailure(readings.ran || readings.stopped)
     this.cycleWorkObserved = false
     this.cycleTurn = null
+    this.cycleInput = null
     this.inputChoiceWorkObserved = false
     this.usageLimitEvidence = null
     // End suppressed work even when no turn is open, at the real settle time.

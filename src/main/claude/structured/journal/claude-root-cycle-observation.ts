@@ -3,7 +3,7 @@ import type { ClaudeContextFacts } from '../../context-usage/claude-context-fact
 import type { ClaudeStructuredSessionEvent } from '../lifecycle/claude-structured-session-event'
 import { journalClaudeFullAccessRefusal } from '../permissions/claude-full-access-refusal-notice'
 import type { ClaudeOpenTurn } from '../turns/claude-open-turn'
-import { isRootClaudeFrame } from '../turns/claude-turn-opening'
+import { claudeFrameInputUuid, isRootClaudeFrame } from '../turns/claude-turn-opening'
 import type { ClaudeJournalTranslatorDeps } from './claude-journal-translator-contract'
 
 type ClaudeRootCycleObservationDeps = {
@@ -33,7 +33,7 @@ export function observeClaudeRootCycleFrame(
     event.message.type === 'assistant' ||
     event.message.type === 'stream_event'
   ) {
-    turn.observeProviderCycleWork()
+    turn.observeProviderCycleWork(event.startsTurn ? null : claudeFrameInputUuid(event.message))
     turn.inputChoiceWorkObserved ||=
       event.message.type !== 'assistant' ||
       event.message.is_api_error_message !== true ||

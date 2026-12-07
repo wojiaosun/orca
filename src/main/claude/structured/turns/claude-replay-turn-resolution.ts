@@ -64,9 +64,10 @@ export function resolveClaudeReplayTurn(
   // Explicit correlation outranks content and queue order across identical prompts and timeout boundaries.
   // Each folded send settles under its own UUID, never a shared result-frame alias.
   const resultUserMessageUuids = isCompletedCommand ? claudeResultUserMessageUuids(message) : []
+  const explicitInputUuid = readClaudeFrameString(message, 'user_message_uuid')
+  const rootResult = isCompletedCommand && isRootClaudeFrame(message)
   const userMessageUuid =
-    readClaudeFrameString(message, 'user_message_uuid') ??
-    (resultUserMessageUuids.length === 1 ? resultUserMessageUuids[0] : undefined)
+    explicitInputUuid ?? (resultUserMessageUuids.length === 1 ? resultUserMessageUuids[0] : null)
   for (const member of resultUserMessageUuids) {
     if (member === userMessageUuid) {
       continue
@@ -82,52 +83,42 @@ export function resolveClaudeReplayTurn(
       recoverLateIdentity(session, late, member, false, onSettledLate)
     }
   }
-  if (userMessageUuid) {
-    const exact = session.dispatchWaiters.find(
-      (candidate) => candidate.sentUuid === userMessageUuid
-    )
-    if (exact) {
-      // A Stop before Claude checked the prompt ends it unechoed; Claude lists it as dropped, never run.
-      if (
-        isCompletedCommand &&
-        message.terminal_reason === 'aborted_streaming' &&
-        !exact.acceptsResult
-      ) {
-        settleCancelledClaudeDispatchWaiters(session, [exact.sentUuid], onSettledLate)
-        return null
-      }
-      return settleLiveDispatch(
-        session,
-        exact,
-        uuid,
-        isUserReplay,
-        onSettledLate,
-        isUserReplay || (isCompletedCommand && isRootClaudeFrame(message))
-      )
-    }
-    const retired = session.retiredDispatchWaiters.find(
-      (candidate) => candidate.sentUuid === userMessageUuid
-    )
-    if (retired) {
-      forgetRetiredWaiter(session, retired)
-      recoverLateIdentity(session, retired, uuid, isUserReplay, onSettledLate)
-      return null
-    }
-    return null
-  }
-  if (resultUserMessageUuids.length > 0) {
+  if (!userMessageUuid && resultUserMessageUuids.length > 0) {
     // An explicit list is complete; queue order must not claim unnamed sends.
     return null
   }
-
-  const exact = session.dispatchWaiters.find((candidate) => candidate.sentUuid === uuid)
+  const sentUuid = userMessageUuid ?? uuid
+  const receiptUuid = userMessageUuid && !explicitInputUuid ? sentUuid : uuid
+  const exact = session.dispatchWaiters.find((candidate) => candidate.sentUuid === sentUuid)
   if (exact) {
-    return settleLiveDispatch(session, exact, uuid, isUserReplay, onSettledLate, isUserReplay)
+    // A Stop before Claude checked the prompt ends it unechoed; Claude lists it as dropped, never run.
+    if (
+      userMessageUuid &&
+      isCompletedCommand &&
+      message.terminal_reason === 'aborted_streaming' &&
+      !exact.acceptsResult
+    ) {
+      settleCancelledClaudeDispatchWaiters(session, [sentUuid], onSettledLate)
+      return null
+    }
+    return settleLiveDispatch(
+      session,
+      exact,
+      receiptUuid,
+      isUserReplay,
+      onSettledLate,
+      isUserReplay ? 'echo' : rootResult && userMessageUuid ? 'result' : undefined
+    )
   }
-  const retired = session.retiredDispatchWaiters.find((candidate) => candidate.sentUuid === uuid)
+  const retired = session.retiredDispatchWaiters.find(
+    (candidate) => candidate.sentUuid === sentUuid
+  )
   if (retired) {
     forgetRetiredWaiter(session, retired)
-    recoverLateIdentity(session, retired, uuid, isUserReplay, onSettledLate)
+    recoverLateIdentity(session, retired, receiptUuid, isUserReplay, onSettledLate)
+    return null
+  }
+  if (userMessageUuid) {
     return null
   }
 
@@ -167,12 +158,8 @@ export function resolveClaudeReplayTurn(
   if (isCompletedCommand && session.replayContentFallbackBlocked) {
     return null
   }
-  const waiter = uuid ? session.dispatchWaiters.shift() : undefined
-  if (waiter && uuid) {
-    settleWaiter(session, waiter, uuid, onSettledLate)
-    return isUserReplay
-      ? { requestedAt: waiter.requestedAt, clientMessageId: waiter.clientMessageId }
-      : null
+  if (current) {
+    settleWaiter(session, current, uuid, onSettledLate)
   }
   return null
 }
@@ -184,9 +171,12 @@ function settleLiveDispatch(
   uuid: string,
   isUserReplay: boolean,
   onSettledLate?: ClaudeLateDispatchSettlement,
-  canAnchorOutputTurn = false
+  proof?: 'echo' | 'result'
 ): ClaudeReplayTurnOrigin | null {
-  const opener = startedTurn(session, waiter, canAnchorOutputTurn)
+  const opener = startedTurn(session, waiter, proof)
+  if (opener === 'ambiguous') {
+    return null
+  }
   if (opener) {
     settleWaiter(session, waiter, uuid, onSettledLate, opener)
     return null
@@ -206,10 +196,14 @@ function settleLiveDispatch(
 function startedTurn(
   session: ClaudeSession,
   waiter: ClaudeDispatchWaiter,
-  canAnchorOutputTurn: boolean
-): AgentJournalAnsweredTurnIdentity | undefined {
-  const cycle = session.translator?.turnCycle
-  const turn = cycle?.identity
+  proof: 'echo' | 'result' | undefined
+): AgentJournalAnsweredTurnIdentity | 'ambiguous' | undefined {
+  const translator = session.translator
+  if (!translator) {
+    return undefined
+  }
+  const cycle = translator.turnCycle
+  const turn = cycle.identity
   if (!turn || !cycle.ownsLiveProviderCycle || waiter.steers || !waiter.clientMessageId) {
     return undefined
   }
@@ -217,16 +211,31 @@ function startedTurn(
   if (cycle.userItemId === userItemId) {
     return { turn, via: 'start' }
   }
-  // Claude can stream before sending the opener's UUID-correlated replay or result.
   if (
-    canAnchorOutputTurn &&
-    waiter.priorTurnId !== session.translator?.currentTurnId &&
-    cycle.userItemId === agentJournalItemKey(turn)
+    !proof ||
+    translator.commandTurnId !== null ||
+    waiter.priorTurnId === translator.currentTurnId ||
+    cycle.userItemId !== agentJournalItemKey(turn)
   ) {
-    cycle.anchorStartedSend(userItemId, waiter.requestedAt)
-    return { turn, via: 'start' }
+    return undefined
   }
-  return undefined
+  if (cycle.outputInputUuid !== null) {
+    if (cycle.outputInputUuid !== waiter.sentUuid) {
+      return undefined
+    }
+  } else if (
+    proof === 'echo' &&
+    (session.replayContentFallbackBlocked ||
+      [...session.dispatchWaiters, ...session.retiredDispatchWaiters].some(
+        (other) =>
+          other !== waiter && !other.steers && other.priorTurnId !== translator.currentTurnId
+      ))
+  ) {
+    // An echo proves delivery, not ownership; don't finalize it as a steer before the result can disambiguate.
+    return 'ambiguous'
+  }
+  cycle.anchorStartedSend(userItemId, waiter.requestedAt)
+  return { turn, via: 'start' }
 }
 
 function claudeResultUserMessageUuids(message: Record<string, unknown>): string[] {

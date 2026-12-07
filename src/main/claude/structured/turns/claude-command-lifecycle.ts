@@ -14,7 +14,7 @@ import {
 } from '../dispatch/claude-structured-dispatch'
 import { readClaudeFrameString } from '../startup/claude-structured-init-proof'
 import { claudeText } from '../journal/claude-structured-item-translation'
-import { isRootClaudeFrame } from './claude-turn-opening'
+import { claudeFrameInputUuid, isRootClaudeFrame } from './claude-turn-opening'
 import type { ClaudeLateDispatchSettlement } from './claude-replay-turn-resolution'
 import type { ClaudeStartedSend } from '../claude-structured-dispatch-state'
 import type { ClaudeSession } from '../claude-structured-session-state'
@@ -71,9 +71,15 @@ export function observeClaudeCommandLifecycle(
 }
 
 /** Local commands such as `/goal` can output before their echo; bind them to the started send. */
-export function claudeStartedUnechoedSend(session: ClaudeSession): ClaudeStartedSend | null {
+export function claudeStartedUnechoedSend(
+  session: ClaudeSession,
+  inputUuid: string | null = null
+): ClaudeStartedSend | null {
   const waiter = session.dispatchWaiters.find(
-    (candidate) => candidate.commandLifecycle === 'started' && candidate.clientMessageId !== null
+    (candidate) =>
+      candidate.commandLifecycle === 'started' &&
+      candidate.clientMessageId !== null &&
+      (inputUuid === null || inputUuid === candidate.sentUuid)
   )
   return waiter?.clientMessageId
     ? {
@@ -113,7 +119,13 @@ export function claudeFrameSendFacts(
   message: Record<string, unknown>,
   startsTurn: boolean
 ): ClaudeFrameSendFacts {
-  const startedSend = !startsTurn && session ? claudeStartedUnechoedSend(session) : null
+  const rootOutput =
+    isRootClaudeFrame(message) && (message.type === 'assistant' || message.type === 'stream_event')
+  const inputUuid = rootOutput ? claudeFrameInputUuid(message) : null
+  const startedSend =
+    !startsTurn && session && (!rootOutput || inputUuid || session.dispatchWaiters.length === 1)
+      ? claudeStartedUnechoedSend(session, inputUuid)
+      : null
   const renamedTo = claudeUserRenamedSession(session, message)
   if (!startedSend && !renamedTo) {
     return NO_SEND_FACTS
