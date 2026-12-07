@@ -141,7 +141,7 @@ describe('Claude turn ownership across output and send echoes', () => {
     }
   )
 
-  it.each(['uncorrelated result', 'connection close'] as const)(
+  it.each(['uncorrelated result', 'idle', 'connection close'] as const)(
     'preserves both exact delivery receipts through %s without guessing the opener',
     async (boundary) => {
       const h = openHarness()
@@ -154,20 +154,32 @@ describe('Claude turn ownership across output and send echoes', () => {
         echo(h, 11_002, a)
         if (boundary === 'uncorrelated result') {
           h.emit(11_003, { type: 'result', subtype: 'success', uuid: 'result' })
+        } else if (boundary === 'idle') {
+          h.emit(11_003, {
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            uuid: 'idle'
+          })
         } else {
           await h.adapter.closeAll()
         }
-        expect(
-          h.lateSettlements
-            .map(
-              (r) =>
-                'providerIdentity' in r && [r.clientMessageId, r.providerIdentity, r.answeredInTurn]
-            )
-            .sort()
-        ).toEqual([
-          ['group-post-1', { provider: 'claude', sessionId: SESSION, uuid: a }, undefined],
-          ['group-post-2', { provider: 'claude', sessionId: SESSION, uuid: b }, undefined]
-        ])
+        expect(h.lateSettlements).toHaveLength(2)
+        expect(h.lateSettlements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              clientMessageId: 'group-post-1',
+              providerIdentity: { provider: 'claude', sessionId: SESSION, uuid: a }
+            }),
+            expect.objectContaining({
+              clientMessageId: 'group-post-2',
+              providerIdentity: { provider: 'claude', sessionId: SESSION, uuid: b }
+            })
+          ])
+        )
+        for (const receipt of h.lateSettlements) {
+          expect(receipt).not.toHaveProperty('answeredInTurn')
+        }
       } finally {
         await h.adapter.closeAll()
       }
@@ -203,33 +215,101 @@ describe('Claude turn ownership across output and send echoes', () => {
     }
   )
 
-  it('keeps the delivery receipt when Stop aborts an echoed but unattributed input', async () => {
+  const stop = async (h: ReturnType<typeof openHarness>, at: number, uuid: string) => {
+    await expect(
+      h.adapter.cancelTurn({ sessionId: chatIdentity.sessionId, fence: 1 })
+    ).resolves.toMatchObject({ cancelled: true })
+    h.emit(at, {
+      type: 'result',
+      uuid: 'stop-result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      terminal_reason: 'aborted_streaming',
+      user_message_uuids: [uuid]
+    })
+  }
+
+  it('settles only the echoed input named by Stop, without assigning it an opener', async () => {
     const h = openHarness()
     try {
       await h.startSession()
       const a = await dispatch(h, 1)
       await dispatch(h, 2)
       reply(h, 11_000)
-      echo(h, 11_001, a)
       const opener = h.finalTurns()[0]?.userItemId
-      await expect(
-        h.adapter.cancelTurn({ sessionId: chatIdentity.sessionId, fence: 1 })
-      ).resolves.toMatchObject({ cancelled: true })
-      h.emit(11_002, {
-        type: 'result',
-        uuid: 'stop',
-        subtype: 'error_during_execution',
-        is_error: true,
-        terminal_reason: 'aborted_streaming',
-        user_message_uuids: [a]
-      })
+      echo(h, 11_001, a)
+      await stop(h, 11_002, a)
+      expect(h.lateSettlements).toEqual([
+        {
+          sessionId: chatIdentity.sessionId,
+          clientMessageId: 'group-post-1',
+          providerIdentity: { provider: 'claude', sessionId: SESSION, uuid: a }
+        }
+      ])
+      expect(h.turnWrites()).toMatchObject([
+        { turnId: 'assistant-a', state: 'running', userItemId: opener },
+        { turnId: 'assistant-a', state: 'interrupted', outcome: 'cancellation', userItemId: opener }
+      ])
+    } finally {
+      await h.adapter.closeAll()
+    }
+  })
+
+  it('preserves the confirmed opener even when Stop names a different echoed input', async () => {
+    const h = openHarness()
+    try {
+      await h.startSession()
+      const a = await dispatch(h, 1)
+      const b = await dispatch(h, 2)
+      echo(h, 11_000, b)
+      reply(h, 11_001, a)
+      echo(h, 11_002, a)
+      expect(h.finalTurns()).toMatchObject([{ state: 'running', userItemId: 'orca:group-post-1' }])
+      await stop(h, 11_003, b)
       expect(h.lateSettlements).toMatchObject([
-        { clientMessageId: 'group-post-1', providerIdentity: { uuid: a } }
+        {
+          clientMessageId: 'group-post-1',
+          providerIdentity: { uuid: a },
+          answeredInTurn: { via: 'start' }
+        },
+        { clientMessageId: 'group-post-2', providerIdentity: { uuid: b } }
       ])
-      expect(h.lateSettlements[0]).not.toHaveProperty('answeredInTurn')
+      expect(h.lateSettlements[1]).not.toHaveProperty('answeredInTurn')
       expect(h.finalTurns()).toMatchObject([
-        { turnId: 'assistant-a', outcome: 'cancellation', userItemId: opener }
+        {
+          turnId: 'assistant-a',
+          state: 'interrupted',
+          outcome: 'cancellation',
+          userItemId: 'orca:group-post-1'
+        }
       ])
+    } finally {
+      await h.adapter.closeAll()
+    }
+  })
+
+  it('withdraws only the unechoed input whose send UUID Stop names', async () => {
+    const h = openHarness()
+    try {
+      await h.startSession()
+      const a = await dispatch(h, 1)
+      const b = await dispatch(h, 2)
+      await stop(h, 11_000, a)
+      expect(h.lateSettlements).toMatchObject([
+        {
+          clientMessageId: 'group-post-1',
+          state: 'rejected',
+          reason: 'provider_cancelled_before_start',
+          unrun: true
+        }
+      ])
+      expect(h.lateSettlements[0]).not.toHaveProperty('providerIdentity')
+      echo(h, 11_001, b)
+      expect(h.lateSettlements).toHaveLength(2)
+      expect(h.lateSettlements[1]).toMatchObject({
+        clientMessageId: 'group-post-2',
+        providerIdentity: { uuid: b }
+      })
     } finally {
       await h.adapter.closeAll()
     }
