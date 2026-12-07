@@ -52,6 +52,14 @@ export function claudeFrameParentRef(frame: Record<string, unknown>): string | n
     : null
 }
 
+export function claudeFrameInputUuid(frame: Record<string, unknown>): string | null {
+  const inputs = frame.user_message_uuids
+  return (
+    claudeText(frame.user_message_uuid) ??
+    (Array.isArray(inputs) && inputs.length === 1 ? claudeText(inputs[0]) : null)
+  )
+}
+
 export type ClaudeTurnSource = { sessionId: string; uuid: string; assistant: boolean }
 
 export function claudeStreamTurnSource(frame: Record<string, unknown>): ClaudeTurnSource | null {

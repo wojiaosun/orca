@@ -40,27 +40,30 @@ const stopFrames: Record<string, unknown>[] = [
   lifecycle('cancelled')
 ]
 
-function stop() {
-  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the uuid-correlated path reads only these fields; translator is optional.
-  const session = {
-    providerSessionId: SESSION,
-    dispatchSequence: 0,
-    dispatchWaiters: [],
-    retiredDispatchWaiters: []
-  } as unknown as ClaudeSession
-  const { promise } = waitForReplay(session, false, SENT, 'key', 'client-1', null)
-  const settled: ClaudeLateDispatchOutcome[] = []
-  for (const frame of stopFrames) {
-    resolveClaudeReplayTurn(session, frame, (outcome) => settled.push(outcome))
+it.each(['scalar plus list', 'list only'] as const)(
+  'settles the prompt dropped on Stop as unrun with %s correlation',
+  async (correlation) => {
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the uuid-correlated path reads only these fields; translator is optional.
+    const session = {
+      providerSessionId: SESSION,
+      dispatchSequence: 0,
+      dispatchWaiters: [],
+      retiredDispatchWaiters: []
+    } as unknown as ClaudeSession
+    const { promise } = waitForReplay(session, false, SENT, 'key', 'client-1', null)
+    const settled: ClaudeLateDispatchOutcome[] = []
+    for (const frame of stopFrames) {
+      const input = correlation === 'list only' ? { ...frame, user_message_uuid: undefined } : frame
+      resolveClaudeReplayTurn(session, input, (outcome) => settled.push(outcome))
+    }
+    expect(settled).toHaveLength(1)
+    expect(settled[0]).toMatchObject({
+      clientMessageId: 'client-1',
+      state: 'rejected',
+      unrun: true
+    })
+    expect(JSON.stringify(settled)).not.toContain(RESULT)
+    expect(await promise).toBeNull()
+    expect(session.dispatchWaiters).toHaveLength(0)
   }
-  return { settled, promise, session }
-}
-
-it('settles a prompt Claude dropped on Stop as unrun, never under the result frame uuid', async () => {
-  const { settled, promise, session } = stop()
-  expect(settled).toHaveLength(1)
-  expect(settled[0]).toMatchObject({ clientMessageId: 'client-1', state: 'rejected', unrun: true })
-  expect(JSON.stringify(settled)).not.toContain(RESULT)
-  expect(await promise).toBeNull()
-  expect(session.dispatchWaiters).toHaveLength(0)
-})
+)

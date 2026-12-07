@@ -14,7 +14,7 @@ import {
 } from '../dispatch/claude-structured-dispatch'
 import { readClaudeFrameString } from '../startup/claude-structured-init-proof'
 import { claudeText } from '../journal/claude-structured-item-translation'
-import { isRootClaudeFrame } from './claude-turn-opening'
+import { claudeFrameInputUuid, isRootClaudeFrame } from './claude-turn-opening'
 import type { ClaudeLateDispatchSettlement } from './claude-replay-turn-resolution'
 import type { ClaudeStartedSend } from '../claude-structured-dispatch-state'
 import type { ClaudeSession } from '../claude-structured-session-state'
@@ -35,11 +35,10 @@ export function observeClaudeCommandLifecycle(
   onSettledLate?: ClaudeLateDispatchSettlement
 ): void {
   const commandUuid = readClaudeFrameString(message, 'command_uuid')
-  // Echoed sends leave both lists and cannot be rejected here.
   const waiter = [...session.dispatchWaiters, ...session.retiredDispatchWaiters].find(
     (candidate) => candidate.sentUuid === commandUuid
   )
-  if (!waiter) {
+  if (!waiter || waiter.echoUuid) {
     return
   }
   const state = message.state
@@ -71,9 +70,17 @@ export function observeClaudeCommandLifecycle(
 }
 
 /** Local commands such as `/goal` can output before their echo; bind them to the started send. */
-export function claudeStartedUnechoedSend(session: ClaudeSession): ClaudeStartedSend | null {
+export function claudeStartedUnechoedSend(
+  session: ClaudeSession,
+  inputUuid: string | null = null
+): ClaudeStartedSend | null {
   const waiter = session.dispatchWaiters.find(
-    (candidate) => candidate.commandLifecycle === 'started' && candidate.clientMessageId !== null
+    (candidate) =>
+      candidate.clientMessageId !== null &&
+      (inputUuid === null
+        ? !candidate.echoUuid && candidate.commandLifecycle === 'started'
+        : inputUuid === candidate.sentUuid &&
+          (candidate.echoUuid !== undefined || candidate.commandLifecycle === 'started'))
   )
   return waiter?.clientMessageId
     ? {
@@ -113,7 +120,13 @@ export function claudeFrameSendFacts(
   message: Record<string, unknown>,
   startsTurn: boolean
 ): ClaudeFrameSendFacts {
-  const startedSend = !startsTurn && session ? claudeStartedUnechoedSend(session) : null
+  const rootOutput =
+    isRootClaudeFrame(message) && (message.type === 'assistant' || message.type === 'stream_event')
+  const inputUuid = rootOutput ? claudeFrameInputUuid(message) : null
+  const startedSend =
+    !startsTurn && session && (!rootOutput || inputUuid || session.dispatchWaiters.length === 1)
+      ? claudeStartedUnechoedSend(session, inputUuid)
+      : null
   const renamedTo = claudeUserRenamedSession(session, message)
   if (!startedSend && !renamedTo) {
     return NO_SEND_FACTS
@@ -131,7 +144,11 @@ export function claudeHeldSends(session: ClaudeSession): ReadonlySet<string> {
 
 /** Pending lifecycle-tracked sends must keep the idle sweep from resting the child. */
 export function claudeHoldsDispatch(session: ClaudeSession | undefined): boolean {
-  return session?.dispatchWaiters.some((waiter) => waiter.commandLifecycle !== undefined) ?? false
+  return (
+    session?.dispatchWaiters.some(
+      (waiter) => waiter.echoUuid || waiter.commandLifecycle !== undefined
+    ) ?? false
+  )
 }
 
 /** Idle can precede queued work starting; release only started, unanswered sends as uncertain. */
