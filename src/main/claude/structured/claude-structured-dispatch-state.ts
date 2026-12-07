@@ -29,6 +29,8 @@ export type ClaudeDispatchWaiter = {
   requestedAt: number | null
   /** A turn already open at handoff cannot have been opened by this send. */
   priorTurnId: string | null
+  /** Delivery is proven, but the provider has not disambiguated the opener. */
+  echoUuid?: string
   /** Set when the provider replay settled this waiter before send returned. */
   settledUuid?: string
   /** Sent with priority `now`: the step it interrupts hands its open turn to this send. */

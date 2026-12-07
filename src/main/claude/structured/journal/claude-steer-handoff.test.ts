@@ -256,7 +256,23 @@ function openHarness(options?: {
   }
 }
 
-describe('Claude turn ownership when assistant output precedes the send receipt', () => {
+describe('Claude turn ownership across output and send echoes', () => {
+  const echo = (h: ReturnType<typeof openHarness>, at: number, uuid: string) =>
+    h.emit(at, {
+      type: 'user',
+      uuid,
+      isReplay: true,
+      message: { role: 'user', content: groupPrompt().blocks }
+    })
+
+  const reply = (h: ReturnType<typeof openHarness>, at: number, input?: string) =>
+    h.emit(at, {
+      type: 'assistant',
+      uuid: 'assistant-a',
+      user_message_uuid: input,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] }
+    })
+
   async function dispatch(h: ReturnType<typeof openHarness>, number: number): Promise<string> {
     await h.adapter.dispatch({
       sessionId: 'chat-1',
@@ -327,18 +343,8 @@ describe('Claude turn ownership when assistant output precedes the send receipt'
         if (foldedStarted) {
           h.emit(10_999, { type: 'command_lifecycle', command_uuid: b, state: 'started' })
         }
-        h.emit(11_000, {
-          type: 'assistant',
-          uuid: 'assistant-a',
-          ...(correlated ? { user_message_uuid: a } : {}),
-          message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] }
-        })
-        h.emit(11_001, {
-          type: 'user',
-          uuid: b,
-          isReplay: true,
-          message: { role: 'user', content: [{ type: 'text', text: 'Reply in group' }] }
-        })
+        reply(h, 11_000, correlated ? a : undefined)
+        echo(h, 11_001, b)
         expect(
           h.lateSettlements.map(
             (receipt) => 'providerIdentity' in receipt && receipt.answeredInTurn?.via
@@ -358,6 +364,68 @@ describe('Claude turn ownership when assistant output precedes the send receipt'
         expect(h.finalTurns()).toMatchObject([
           { turnId: 'assistant-a', userItemId: 'orca:group-post-1', outcome: 'success' }
         ])
+      } finally {
+        await h.adapter.closeAll()
+      }
+    }
+  )
+
+  it.each(['uncorrelated result', 'connection close'] as const)(
+    'preserves both exact delivery receipts through %s without guessing the opener',
+    async (boundary) => {
+      const h = openHarness()
+      try {
+        await h.startSession()
+        const a = await dispatch(h, 1)
+        const b = await dispatch(h, 2)
+        reply(h, 11_000)
+        echo(h, 11_001, b)
+        echo(h, 11_002, a)
+        if (boundary === 'uncorrelated result') {
+          h.emit(11_003, { type: 'result', subtype: 'success', uuid: 'result' })
+        } else {
+          await h.adapter.closeAll()
+        }
+        expect(
+          h.lateSettlements
+            .map(
+              (r) =>
+                'providerIdentity' in r && [r.clientMessageId, r.providerIdentity, r.answeredInTurn]
+            )
+            .sort()
+        ).toEqual([
+          ['group-post-1', { provider: 'claude', sessionId: SESSION, uuid: a }, undefined],
+          ['group-post-2', { provider: 'claude', sessionId: SESSION, uuid: b }, undefined]
+        ])
+      } finally {
+        await h.adapter.closeAll()
+      }
+    }
+  )
+
+  it.each([11_001, 11_003])(
+    'only the named input owns output when B echoes first (A echo at %i)',
+    async (aAt) => {
+      const h = openHarness()
+      try {
+        await h.startSession()
+        const a = await dispatch(h, 1)
+        const b = await dispatch(h, 2)
+        echo(h, 11_000, b)
+        const frames = [() => echo(h, aAt, a), () => reply(h, 11_002, a)]
+        for (const emit of aAt < 11_002 ? frames : frames.toReversed()) {
+          emit()
+        }
+        h.emit(11_004, { type: 'result', subtype: 'success', uuid: 'result' })
+        expect(h.finalTurns()).toMatchObject([
+          { userItemId: 'orca:group-post-1', outcome: 'success' }
+        ])
+        expect(h.lateSettlements).toHaveLength(2)
+        const receipt = h.lateSettlements.find((r) => r.clientMessageId === 'group-post-1')
+        expect(receipt).toMatchObject({
+          providerIdentity: { uuid: a },
+          answeredInTurn: { via: 'start' }
+        })
       } finally {
         await h.adapter.closeAll()
       }
@@ -453,12 +521,7 @@ describe('Claude turn ownership when assistant output precedes the send receipt'
           message: { id: 'msg_1', role: 'assistant', content: [] }
         }
       })
-      h.emit(11_001, {
-        type: 'user',
-        uuid,
-        isReplay: true,
-        message: { role: 'user', content: [{ type: 'text', text: 'Reply in group' }] }
-      })
+      echo(h, 11_001, uuid)
       expect(journalDomainSubmission(scope, 'group-post-1')).toMatchObject({
         dispatchState: 'accepted',
         answeredInTurn: { via: 'start' }

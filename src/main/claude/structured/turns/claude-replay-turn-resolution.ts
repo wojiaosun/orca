@@ -3,8 +3,12 @@ import {
   releaseClaudeDispatchesUnansweredAtIdle
 } from './claude-command-lifecycle'
 import { claudeSessionStateEndsTurn } from './claude-session-state-turn-over'
-import { isRootClaudeFrame } from './claude-turn-opening'
-import { forgetRetiredWaiter } from '../dispatch/claude-structured-dispatch-waiters'
+import { claudeFrameInputUuid, isRootClaudeFrame } from './claude-turn-opening'
+import {
+  flushClaudeDispatchEchoes,
+  forgetRetiredWaiter,
+  settleClaudeDispatchWaiter as settleWaiter
+} from '../dispatch/claude-structured-dispatch-waiters'
 import { settleCancelledClaudeDispatchWaiters } from '../dispatch/claude-structured-dispatch'
 import {
   claudeHasReplayContent,
@@ -17,10 +21,7 @@ import type {
 import type { ClaudeSession } from '../claude-structured-session-state'
 import { readClaudeFrameString } from '../startup/claude-structured-init-proof'
 import { claudeDispatchContentKey } from '../dispatch/claude-structured-dispatch-content'
-import {
-  agentJournalItemKey,
-  agentJournalSubmissionKey
-} from '../../../../shared/agent-session/journal/agent-session-journal-item-key'
+import { claudeReplayOpener as startedTurn } from './claude-replay-opener'
 import type { AgentJournalAnsweredTurnIdentity } from '../../../../shared/agent-session/journal/agent-session-journal-types'
 
 /** Settle provider-proven delivery independently of replay-row acceptance reconciliation. */
@@ -36,13 +37,49 @@ export function resolveClaudeReplayTurn(
   message: Record<string, unknown>,
   onSettledLate?: ClaudeLateDispatchSettlement
 ): ClaudeReplayTurnOrigin | null {
+  const root = isRootClaudeFrame(message) && message.session_id === session.providerSessionId
+  if (root && (message.type === 'assistant' || message.type === 'stream_event')) {
+    const input = claudeFrameInputUuid(message)
+    const waiter = input && session.dispatchWaiters.find((entry) => entry.sentUuid === input)
+    if (waiter && waiter.echoUuid) {
+      const opener = startedTurn(session, waiter, 'output')
+      if (opener && opener !== 'ambiguous') {
+        settleWaiter(session, waiter, waiter.echoUuid, onSettledLate, opener)
+      }
+    }
+    return null
+  }
+  const origin = resolveClaudeDispatchFrame(session, message, onSettledLate)
+  if (root && message.type === 'result') {
+    flushClaudeDispatchEchoes(session, onSettledLate, (waiter) => {
+      const opener = startedTurn(session, waiter, undefined)
+      return opener === 'ambiguous' ? undefined : opener
+    })
+  }
+  return origin
+}
+
+function resolveClaudeDispatchFrame(
+  session: ClaudeSession,
+  message: Record<string, unknown>,
+  onSettledLate?: ClaudeLateDispatchSettlement
+): ClaudeReplayTurnOrigin | null {
   if (message.type === 'command_lifecycle') {
     observeClaudeCommandLifecycle(session, message, onSettledLate)
     return null
   }
   if (claudeSessionStateEndsTurn(message)) {
+    flushClaudeDispatchEchoes(session, onSettledLate)
     releaseClaudeDispatchesUnansweredAtIdle(session, onSettledLate)
     return null
+  }
+  if (
+    message.type === 'system' &&
+    message.subtype === 'init' &&
+    isRootClaudeFrame(message) &&
+    session.translator?.turnCycle.ownsLiveProviderCycle
+  ) {
+    flushClaudeDispatchEchoes(session, onSettledLate)
   }
   const envelope = readClaudeMessageEnvelope(message)
   const isUserReplay =
@@ -96,6 +133,7 @@ export function resolveClaudeReplayTurn(
       userMessageUuid &&
       isCompletedCommand &&
       message.terminal_reason === 'aborted_streaming' &&
+      !exact.echoUuid &&
       !exact.acceptsResult
     ) {
       settleCancelledClaudeDispatchWaiters(session, [sentUuid], onSettledLate)
@@ -129,7 +167,7 @@ export function resolveClaudeReplayTurn(
       const compatible = session.dispatchWaiters.filter(
         (candidate) => candidate.replayContentKey === replayContentKey
       )
-      if (compatible.length === 1) {
+      if (compatible.length === 1 && !compatible[0]?.echoUuid) {
         const [candidate] = compatible
         return settleLiveDispatch(session, candidate!, uuid, true, onSettledLate)
       }
@@ -147,7 +185,7 @@ export function resolveClaudeReplayTurn(
     return null
   }
   const current = session.dispatchWaiters[0]
-  if (isCompletedCommand && !current?.acceptsResult) {
+  if (!current?.acceptsResult || current.echoUuid) {
     return null
   }
   // Any retired waiter makes queue-order correlation ambiguous for uncorrelated legacy results.
@@ -175,6 +213,7 @@ function settleLiveDispatch(
 ): ClaudeReplayTurnOrigin | null {
   const opener = startedTurn(session, waiter, proof)
   if (opener === 'ambiguous') {
+    waiter.echoUuid ??= uuid
     return null
   }
   if (opener) {
@@ -193,51 +232,6 @@ function settleLiveDispatch(
     : null
 }
 
-function startedTurn(
-  session: ClaudeSession,
-  waiter: ClaudeDispatchWaiter,
-  proof: 'echo' | 'result' | undefined
-): AgentJournalAnsweredTurnIdentity | 'ambiguous' | undefined {
-  const translator = session.translator
-  if (!translator) {
-    return undefined
-  }
-  const cycle = translator.turnCycle
-  const turn = cycle.identity
-  if (!turn || !cycle.ownsLiveProviderCycle || waiter.steers || !waiter.clientMessageId) {
-    return undefined
-  }
-  const userItemId = agentJournalSubmissionKey(waiter.clientMessageId)
-  if (cycle.userItemId === userItemId) {
-    return { turn, via: 'start' }
-  }
-  if (
-    !proof ||
-    translator.commandTurnId !== null ||
-    waiter.priorTurnId === translator.currentTurnId ||
-    cycle.userItemId !== agentJournalItemKey(turn)
-  ) {
-    return undefined
-  }
-  if (cycle.outputInputUuid !== null) {
-    if (cycle.outputInputUuid !== waiter.sentUuid) {
-      return undefined
-    }
-  } else if (
-    proof === 'echo' &&
-    (session.replayContentFallbackBlocked ||
-      [...session.dispatchWaiters, ...session.retiredDispatchWaiters].some(
-        (other) =>
-          other !== waiter && !other.steers && other.priorTurnId !== translator.currentTurnId
-      ))
-  ) {
-    // An echo proves delivery, not ownership; don't finalize it as a steer before the result can disambiguate.
-    return 'ambiguous'
-  }
-  cycle.anchorStartedSend(userItemId, waiter.requestedAt)
-  return { turn, via: 'start' }
-}
-
 function claudeResultUserMessageUuids(message: Record<string, unknown>): string[] {
   const uuids = message.user_message_uuids
   return Array.isArray(uuids)
@@ -249,29 +243,6 @@ function claudeResultUserMessageUuids(message: Record<string, unknown>): string[
 function joinedTurn(session: ClaudeSession): AgentJournalAnsweredTurnIdentity | undefined {
   const turn = session.translator?.turnCycle.identity
   return turn ? { turn, via: 'steer' } : undefined
-}
-
-function settleWaiter(
-  session: ClaudeSession,
-  waiter: ClaudeDispatchWaiter,
-  uuid: string,
-  onSettledLate?: ClaudeLateDispatchSettlement,
-  answeredInTurn?: AgentJournalAnsweredTurnIdentity
-): void {
-  const index = session.dispatchWaiters.indexOf(waiter)
-  if (index !== -1) {
-    session.dispatchWaiters.splice(index, 1)
-  }
-  waiter.settledUuid = uuid
-  waiter.resolve(uuid)
-  // Admission already returned; this replay settles delivery.
-  if (waiter.clientMessageId) {
-    onSettledLate?.({
-      clientMessageId: waiter.clientMessageId,
-      providerIdentity: { provider: 'claude', sessionId: session.providerSessionId, uuid },
-      ...(answeredInTurn ? { answeredInTurn } : {})
-    })
-  }
 }
 
 function recoverLateIdentity(
